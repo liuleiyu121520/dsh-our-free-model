@@ -31132,18 +31132,18 @@ var RemoteCatalogGate = class {
   /**
    * 至多发起一次加载。
    *
-   * - 冷却中：**不调用** `run`，直接返回。
+   * - 冷却中仅允许新一轮显式目录刷新，普通读取不重试。
    * - 已有在飞的加载：等它，不重复调用 `run`。
    * - 否则调用 `run`；返回 `false`（或抛错）即进入冷却。
    *
    * @param run 执行实际拉取，并在成功时自行落缓存；返回是否拿到了非空目录。
    */
-  async run(run) {
+  async run(run, options = {}) {
     if (this.inFlight !== void 0) {
-      await this.inFlight;
+      if (!await this.inFlight) options.onRefreshFailed?.();
       return;
     }
-    if (this.cooling()) return;
+    if (!options.refreshRemote && this.cooling()) return;
     const task = (async () => {
       try {
         return await run();
@@ -31155,6 +31155,7 @@ var RemoteCatalogGate = class {
     try {
       const got = await task;
       this.retryAt = got ? void 0 : this.now() + this.cooldownMs;
+      if (!got) options.onRefreshFailed?.();
     } finally {
       if (this.inFlight === task) this.inFlight = void 0;
     }
@@ -32058,27 +32059,30 @@ async function fetchSignedGet(fetcher, url, ak, sk, st, extraUnsignedHeaders) {
     return void 0;
   }
 }
-async function fetchCodeArtsRemoteModels(credential, fetcher = directFetch) {
+async function fetchCodeArtsRemoteModels(credential, fetcher = directFetch, sources = {}, isCurrent = () => true) {
   const { access_key_id: ak, secret_access_key: sk, security_token: st } = credential;
   if (!ak || !sk) return [];
-  const models = [];
-  const seen = /* @__PURE__ */ new Set();
+  let gatewayModels;
+  let builtinModels;
   const benefitIds = [];
   const gatewayText = await fetchSignedGet(fetcher, OPENGW_GATEWAY_CONFIG_URL, ak, sk, st);
   if (gatewayText !== void 0) {
     const arr = extractJsonArray(gatewayText, ["result", "models"]);
     if (arr !== void 0) {
+      const models = [];
+      const seen2 = /* @__PURE__ */ new Set();
       for (const item of arr) {
         if (typeof item === "object" && item !== null) {
           const entry = item;
           const rawId = typeof entry["model_id"] === "string" ? entry["model_id"] : "";
-          const mi = parseModelInfo(entry, seen);
+          const mi = parseModelInfo(entry, seen2);
           if (mi) {
             if (rawId.length > 0 && normalizeModelId(rawId) === rawId) benefitIds.push(mi.id);
             models.push(mi);
           }
         }
       }
+      if (models.length > 0) gatewayModels = models;
     }
   }
   const snapText = await fetchSignedGet(fetcher, SNAP_MODEL_BUILTIN_URL, ak, sk, st, {
@@ -32089,19 +32093,32 @@ async function fetchCodeArtsRemoteModels(credential, fetcher = directFetch) {
   if (snapText !== void 0) {
     const arr = extractJsonArray(snapText, ["builtinModels"]);
     if (arr !== void 0) {
+      const models = [];
+      const seen2 = /* @__PURE__ */ new Set();
       for (const item of arr) {
         if (typeof item === "object" && item !== null) {
-          const mi = parseModelInfo(item, seen);
+          const mi = parseModelInfo(item, seen2);
           if (mi) models.push(mi);
         }
       }
+      if (models.length > 0) builtinModels = models;
     }
   }
-  if (benefitIds.length > 0) {
+  if (benefitIds.length > 0 && isCurrent()) {
     setBenefitMemoryCache(benefitIds);
     saveBenefitCache(benefitIds);
   }
-  return models;
+  if (gatewayModels === void 0 && builtinModels === void 0) return [];
+  if (gatewayModels !== void 0) sources.gateway = gatewayModels;
+  if (builtinModels !== void 0) sources.builtin = builtinModels;
+  const primary = gatewayModels ?? builtinModels ?? [];
+  const secondary = gatewayModels !== void 0 ? sources.builtin ?? [] : sources.gateway ?? [];
+  const seen = /* @__PURE__ */ new Set();
+  return [...primary, ...secondary].filter((model) => {
+    if (seen.has(model.id)) return false;
+    seen.add(model.id);
+    return true;
+  });
 }
 function cacheDir() {
   const override = process.env.DSH_CODEARTS_CACHE_DIR;
@@ -33779,15 +33796,15 @@ var CodeArtsAdapter = class extends LlmAdapter {
    * 懒加载远端模型目录。resolveModel 可能先于 listModels 被调用
    * （如直接进入会话），此时同样触发远端拉取。
    */
-  async ensureRemoteModels() {
+  async ensureRemoteModels(options = {}) {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
+    if (fetchRemote === void 0 || !options.refreshRemote && this.remoteModels !== void 0) return;
     await this.catalogGate.run(async () => {
       const models = await fetchRemote();
       if (models.length === 0) return false;
       this.remoteModels = models;
       return true;
-    });
+    }, options);
   }
   /**
    * 完整模型目录（**不应用用户黑名单**）。
@@ -33801,9 +33818,9 @@ var CodeArtsAdapter = class extends LlmAdapter {
     const source = this.remoteModels ?? DEFAULT_MODELS.map((id) => ({ id, name: id }));
     return source.filter((m) => !/-VL-/i.test(m.id) && !/-VL$/i.test(m.id)).map((m) => ({ id: m.id, name: m.name }));
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, PROVIDER)) return [];
-    await this.ensureRemoteModels();
+    await this.ensureRemoteModels(options);
     const visible = this.listAllModels();
     const disabled = this.options.accountPool?.disabledModelsFor(PROVIDER);
     const listed = disabled === void 0 || disabled.size === 0 ? visible : visible.filter((m) => !disabled.has(m.id));
@@ -34808,7 +34825,8 @@ function parseModelsFromConfig(body) {
     }
   }
   const promotions = parsePromotions(record);
-  const agentReferencedIds = /* @__PURE__ */ new Set();
+  const trialIds = trialModelIds(record);
+  const agentReferencedIds = new Set(trialIds);
   if (Array.isArray(record.agents)) {
     for (const agent of record.agents) {
       if (typeof agent !== "object" || agent === null) continue;
@@ -34854,22 +34872,7 @@ function parseModelsFromConfig(body) {
     if (found) break;
   }
   for (const id of metaById.keys()) push(id);
-  for (const id of trialModelIds(record)) {
-    if (isAutoSelectAlias(id) || seen.has(id)) continue;
-    seen.add(id);
-    const meta = metaById.get(id);
-    const rate = normalizeCreditsRate(meta?.credits);
-    const discounted = promotions.get(id);
-    parsed.push({
-      id,
-      name: displayNameForModel(id),
-      ...parseModelMeta(meta),
-      ...rate !== void 0 ? { creditsRate: rate } : {},
-      ...discounted !== void 0 ? { discountedCreditsRate: discounted } : {},
-      // 试用横幅本身就是「服务端推荐可用」的信号，与 agent 引用同义。
-      agentReferenced: true
-    });
-  }
+  for (const id of trialIds) push(id);
   return parsed;
 }
 var PREFERRED_AGENT_NAMES = ["cli", "craft"];
@@ -35306,28 +35309,32 @@ var CONTENT_FINGERPRINTS = [
     // Claude Code 会把计费头行塞进 system 首块: x-anthropic-billing-header: cc_version=...; cc_entrypoint=cli;
     // 2026-11-20 实测(workbuddy 端点, 同账号/模型/头, max_tokens=1): 整行拦、换版本号拦、
     // 仅「x-anthropic-billing-header: test」也拦; 去掉头名或换头名均放行——触发面是头名字面量。
-    // 与上一条身份句指纹配合: 两条都改写后, Claude Code 全部 14 个真实 system 块回放放行。
+    // 与下一条身份句指纹配合: 两条都改写后, Claude Code 全部 14 个真实 system 块(捕获自
+    // 本机 claude.exe v2.1.325 实发请求, 共 483KB)经网关回放全部放行。
     find: "x-anthropic-billing-header:",
     replace: "x-client-billing-header:",
-    note: "本机 2026-11-20 对 www.workbuddy.ai 实测: 头名字面量单点触发(A/B/C/D/E 五探针矩阵)"
+    note: "\u672C\u673A 2026-11-20 \u5BF9 www.workbuddy.ai \u5B9E\u6D4B: \u5934\u540D\u5B57\u9762\u91CF\u5355\u70B9\u89E6\u53D1(A/B/C/D/E \u4E94\u63A2\u9488\u77E9\u9635)"
   },
   {
-    // Claude Code 系统提示词的开场身份句。Claude Code 经本网关调 buddy/workbuddy
-    // 被同一风控（400/11128 "Illegal API invocation from an unapproved channel"）
-    // 稳定拦截。本机 2026-11-20 单变量矩阵（同账号/模型/头，max_tokens=16）：
-    // 官方原句 6/6 拦（串行+并发）；近义句（"a CLI tool"/"made by Anthropic"/
-    // 中文表述）、6KB 无标识长 system、带 tools 全放行——内容签名，非大小/工具。
-    // 触发面是「Claude Code, Anthropic's official CLI for Claude」身份片段
-    // （find 不含句号，段落中部命中同样覆盖）。replace 按渠道映射（用户裁定：
-    // 检测到该签名才改，其他内容不动；其他渠道不经本改写器）：
-    // workbuddy（国际版，www.workbuddy.ai）→ WorkBuddy；buddy（国内版，
-    // copilot.tencent.com，CodeBuddy 系）→ CodeBuddy。
+    // Claude Code 系统提示词的开场身份句。Claude Code 经本网关调
+    // `workbuddy` / `buddy` 时被同一风控（400/11128 "Illegal API invocation
+    // from an unapproved channel"）稳定拦截。本机 2026-11-20 单变量矩阵
+    // （同账号/模型/头，max_tokens=16，workbuddy 端点）：
+    //   - 官方原句 "You are Claude Code, Anthropic's official CLI for Claude." → 6/6 拦（串行+并发）；
+    //   - 近义句 "You are Claude Code, a CLI tool." / "You are made by Anthropic."
+    //     / 中文「Claude Code 交互式命令行工具」→ 全放行；
+    //   - 6KB 长 system 无标识 / 带 tools → 放行（与大小、工具无关，内容签名）。
+    // 触发面是「Claude Code, Anthropic's official CLI for Claude」这一身份
+    // 片段（find 不含句号，段落中部命中同样覆盖）。replace 按渠道映射
+    // （用户 2026-11-20 裁定：检测到该签名才改、其他内容不动；其他渠道
+    // 不经本改写器）：workbuddy（国际版 www.workbuddy.ai）→ WorkBuddy；
+    // buddy（国内版 copilot.tencent.com，CodeBuddy 系）→ CodeBuddy。
     find: "Claude Code, Anthropic's official CLI for Claude",
     replace: {
       buddy: "CodeBuddy, the official coding CLI companion",
       workbuddy: "WorkBuddy, the official coding CLI companion"
     },
-    note: "\u672C\u673A 2026-11-20 \u5BF9 www.workbuddy.ai \u5B9E\u6D4B\uFF1A\u539F\u53E5 6/6 \u62E6\u3001\u8FD1\u4E49\u653E\u884C\uFF08\u540C\u8D26\u53F7/\u6A21\u578B/\u5934\uFF0Cmax_tokens=16\uFF09"
+    note: "\u672C\u673A 2026-11-20 \u53CC\u7AEF\u70B9\u5B9E\u6D4B\uFF1A\u539F\u53E5 6/6 \u62E6\u3001\u8FD1\u4E49\u653E\u884C\uFF1B\u6539\u5199\u540E workbuddy/buddy \u53CC\u6E20\u9053\u653E\u884C\u4E14\u63A2\u9488\u8BC1\u5B9E\u4E0A\u6E38\u6536\u5230\u7684\u5373\u66FF\u6362\u53E5\uFF08\u540C\u8D26\u53F7/\u6A21\u578B/\u5934\uFF0Cmax_tokens=16\uFF09\uFF1Bqodercn \u5BF9\u7167\u65E0\u63A2\u9488\u8BB0\u5F55\uFF08\u539F\u6837\u900F\u4F20\uFF09"
   }
 ];
 var SENTENCE_JOIN_PATTERN = /(?<=[.!?]) (?=[A-Z"'(])/g;
@@ -35348,7 +35355,6 @@ function rewriteTencentContentFingerprints(text, provider) {
   let out = text.replace(SENTENCE_JOIN_PATTERN, "\n");
   for (const rule of COMPILED) {
     if (!out.toLowerCase().includes(rule.findLower)) continue;
-    // replace 支持按渠道映射（对象键 = product id）；字符串条目维持原行为。
     const replacement = typeof rule.replace === "string" ? rule.replace : rule.replace[provider] ?? rule.replace.workbuddy;
     out = out.replace(rule.pattern, replacement);
   }
@@ -35797,15 +35803,6 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
     return { id, name: this.product.displayName };
   }
   /**
-   * 模型列表：优先使用 /v3/config 动态拉取的远端列表，否则回退静态默认。
-   * 动态拉取失败时静默回退（与 Rust fetch_models 的 Vec::new() 语义一致）。
-   */
-  /**
-   * 懒加载远端模型目录（仅拉取一次）。listModels 与 resolveModel 共用：
-   * resolveModel 可能先于 listModels 被调用（如直接进入会话），此时同样
-   * 触发一次远端拉取，保证 /v3/config 的 maxInputTokens 能生效。
-   */
-  /**
    * 按产品的像素预算派生一张图片的**请求版本**。
    *
    * 判据与回退都在共享的 `projectRequestImage` 里（raccoon 用的是同一份 ——
@@ -35821,9 +35818,9 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
       pixelBudget: this.product.imagePixelBudget
     });
   }
-  async ensureRemoteModels() {
+  async ensureRemoteModels(options = {}) {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
+    if (fetchRemote === void 0 || !options.refreshRemote && this.remoteModels !== void 0) return;
     await this.catalogGate.run(async () => {
       const models = await fetchRemote();
       if (models.length === 0) return false;
@@ -35834,7 +35831,7 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
         reconciled.filter((model) => model.contextWindow !== void 0).map((model) => [model.id, model.contextWindow])
       );
       return true;
-    });
+    }, options);
   }
   /**
    * 用产品兜底表校正远端结果。
@@ -35960,9 +35957,9 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
     const source = this.remoteModels ?? this.staticFallbackModels();
     return source.map((model) => ({ id: model.id, name: displayNameFor(model, source) }));
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    await this.ensureRemoteModels();
+    await this.ensureRemoteModels(options);
     const source = this.remoteModels ?? this.staticFallbackModels();
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? source : source.filter((model) => !disabled.has(model.id));
@@ -37618,21 +37615,21 @@ var LobsteraiAdapter = class extends LlmAdapter3 {
     return { id, name: this.product.displayName };
   }
   /**
-   * 懒加载远端模型目录（仅拉取一次）。
+   * 按需加载远端模型目录，主动刷新时重新拉取。
    *
    * `listModels` 与 `resolveModel` 共用：`resolveModel` 可能先于 `listModels`
    * 被调用（如直接从历史会话进入），此时同样需要触发一次拉取。
    */
-  async ensureRemoteModels() {
+  async ensureRemoteModels(options = {}) {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
+    if (fetchRemote === void 0 || !options.refreshRemote && this.remoteModels !== void 0) return;
     await this.catalogGate.run(async () => {
       const models = await fetchRemote();
       if (models.length === 0) return false;
       this.remoteModels = models;
       this.remoteMeta = new Map(models.map((model) => [model.id, model]));
       return true;
-    });
+    }, options);
   }
   /**
    * 模型接受的输入模态。
@@ -37715,9 +37712,9 @@ var LobsteraiAdapter = class extends LlmAdapter3 {
     const source = this.remoteModels ?? this.staticFallbackModels();
     return source.map((model) => ({ id: model.id, name: displayNameFor2(model) }));
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    await this.ensureRemoteModels();
+    await this.ensureRemoteModels(options);
     const source = this.remoteModels ?? this.staticFallbackModels();
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? source : source.filter((model) => !disabled.has(model.id));
@@ -41511,17 +41508,17 @@ var TraeAdapter = class extends LlmAdapter5 {
     const id = typeof provider === "string" && provider.length > 0 ? provider : this.product.id;
     return { id, name: this.product.displayName };
   }
-  /** 懒加载远端模型目录（仅拉取一次）。 */
-  async ensureRemoteModels() {
+  /** 按需加载远端模型目录，主动刷新时重新拉取。 */
+  async ensureRemoteModels(options = {}) {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
+    if (fetchRemote === void 0 || !options.refreshRemote && this.remoteModels !== void 0) return;
     await this.catalogGate.run(async () => {
-      const models = await fetchRemote();
+      const models = await fetchRemote(options.refreshRemote === true);
       if (models.length === 0) return false;
       this.remoteModels = models;
       this.remoteMeta = new Map(models.map((model) => [model.id, model]));
       return true;
-    });
+    }, options);
   }
   /**
    * 模型接受的输入模态 —— **逐模型**判定，不是按 provider 一刀切。
@@ -41673,9 +41670,9 @@ var TraeAdapter = class extends LlmAdapter5 {
     const source = this.remoteModels === void 0 ? this.staticFallbackModels() : this.remoteModels.filter((model) => isTraeModelCallable(model) && model.isHidden !== true);
     return source.map((model) => ({ id: model.id, name: traeDisplayName(model) }));
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    await this.ensureRemoteModels();
+    await this.ensureRemoteModels(options);
     const source = this.listAllModels();
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? source : source.filter((model) => !disabled.has(model.id));
@@ -42942,6 +42939,8 @@ var ClineAdapter = class extends LlmAdapter6 {
   fetchImpl;
   /** 远端模型目录缓存（首次成功后填充）。 */
   remoteModels;
+  /** 各端点最近一次成功结果，仅在确认是同一账号时用于部分失败的回退。 */
+  remoteSources;
   /** 正在进行中的目录加载（避免并发重复请求）。 */
   loading;
   /**
@@ -43006,11 +43005,14 @@ var ClineAdapter = class extends LlmAdapter6 {
    * ⚠️ **并发去重**：`listModels` 与 `resolveModel` 会在启动时被 DSH 并发调用，
    * 不去重会打出多份重复的远端请求（两个端点各一次，乘以并发数）。
    */
-  async ensureRemoteModels() {
-    if (this.remoteModels !== void 0) return;
+  async ensureRemoteModels(options = {}) {
+    if (!options.refreshRemote && this.remoteModels !== void 0) return;
     await this.catalogGate.run(async () => {
       try {
         const credential = await this.options.resolveCredential();
+        const credentialAccount = credential?.account_id?.trim();
+        const poolAccount = credential === void 0 ? void 0 : this.options.currentAccountId?.()?.trim();
+        const account = credentialAccount ? `credential:${credentialAccount}` : poolAccount ? `pool:${poolAccount}` : void 0;
         const load = this.options.loadModels ?? ((opts) => loadClineModels(this.product, {
           ...opts.credential === void 0 ? {} : { credential: opts.credential },
           fetcher: this.fetchImpl
@@ -43019,22 +43021,35 @@ var ClineAdapter = class extends LlmAdapter6 {
           ...credential === void 0 ? {} : { credential }
         });
         const gotRemote = remote !== void 0 ? hasClineRemoteModels(remote) : models.length > 0;
-        let merged = models;
-        if (models.length > 0) {
-          merged = applyModelsDevCatalog(models, await this.ensureModelsDev());
-        }
         for (const warning of warnings) {
           console.warn(`[cline] \u6A21\u578B\u76EE\u5F55\u6765\u6E90\u5931\u8D25\uFF1A${warning}`);
         }
         if (!gotRemote) return false;
+        let nextSources;
+        let sourceModels = models;
+        if (remote !== void 0) {
+          const previous = account !== void 0 && this.remoteSources?.account === account ? this.remoteSources : void 0;
+          const recommended = remote.entries.length > 0 ? { freeIds: [...remote.freeIds], entries: [...remote.entries] } : previous?.recommended;
+          const modelIds = remote.remoteIds.length > 0 ? [...remote.remoteIds] : previous?.models;
+          sourceModels = mergeClineModels(this.product, {
+            freeIds: recommended?.freeIds ?? [],
+            entries: recommended?.entries ?? [],
+            remoteIds: modelIds ?? []
+          });
+          if (account !== void 0) nextSources = { account, recommended, models: modelIds };
+        }
+        let merged = sourceModels;
+        if (sourceModels.length > 0) {
+          merged = applyModelsDevCatalog(sourceModels, await this.ensureModelsDev());
+        }
         this.remoteModels = merged;
-        return true;
+        if (remote !== void 0) this.remoteSources = nextSources;
         return true;
       } catch (error) {
         console.warn(`[cline] \u6A21\u578B\u76EE\u5F55\u62C9\u53D6\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
         return false;
       }
-    });
+    }, options);
   }
   /**
    * 懒加载 models.dev 目录，并发去重。
@@ -43046,14 +43061,14 @@ var ClineAdapter = class extends LlmAdapter6 {
    * @returns 读到的条目；失败返回空 Map（调用方无需区分）。
    */
   async ensureModelsDev() {
-    if (this.modelsDev !== void 0) return this.modelsDev;
     if (this.modelsDevLoading !== void 0) {
       await this.modelsDevLoading;
       return this.modelsDev ?? /* @__PURE__ */ new Map();
     }
     this.modelsDevLoading = (async () => {
       try {
-        this.modelsDev = await this.loadModelsDev();
+        const catalog = await this.loadModelsDev();
+        if (catalog.size > 0) this.modelsDev = catalog;
       } catch (error) {
         console.warn(`[cline] models.dev \u76EE\u5F55\u62C9\u53D6\u5931\u8D25\uFF08\u7F3A\u7684\u6A21\u578B\u4E0E\u56FE\u7247\u80FD\u529B\u9000\u56DE\u672C\u5730\u515C\u5E95\u8868\uFF09\uFF1A${error instanceof Error ? error.message : String(error)}`);
       } finally {
@@ -43093,9 +43108,9 @@ var ClineAdapter = class extends LlmAdapter6 {
     if (this.remoteModels === void 0) void this.ensureRemoteModels();
     return source.map((model) => ({ id: model.id, name: clineDisplayName(model), isFree: model.isFree }));
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    await this.ensureRemoteModels();
+    await this.ensureRemoteModels(options);
     const source = this.remoteModels ?? this.fallbackCatalog();
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? source : source.filter((model) => !disabled.has(model.id));
@@ -43665,16 +43680,11 @@ var LoomyAdapter = class extends LlmAdapter7 {
     return source.map((model) => ({ id: model.id, name: model.name }));
   }
   /**
-   * 取远端模型目录；**失败时不把兜底表写进缓存**。
-   *
-   * ⚠ 原实现是 `this.remoteModels = fallback; return fallback` —— 把兜底表当成
-   * 「已加载」记下，于是一次瞬时失败会让该 provider **整个进程生命周期**都只剩
-   * 兜底模型（用户看不到自己的模型，且无从触发重试，只能重启）。
-   * 改为：只缓存**真实远端目录**，兜底表每次现算（纯本地、零成本），
-   * 并用 {@link RemoteCatalogGate} 的冷却挡住「每模型重试一次」的放大。
+   * 只缓存非空的远端目录，主动刷新失败时继续使用上一次成功结果。
+   * 从未成功时回退静态表，并由 {@link RemoteCatalogGate} 控制失败重试。
    */
-  async loadModels() {
-    if (this.remoteModels !== void 0) return this.remoteModels;
+  async loadModels(options = {}) {
+    if (!options.refreshRemote && this.remoteModels !== void 0) return this.remoteModels;
     const fetchRemote = this.options.fetchRemoteModels;
     if (fetchRemote !== void 0) {
       await this.catalogGate.run(async () => {
@@ -43682,17 +43692,17 @@ var LoomyAdapter = class extends LlmAdapter7 {
         if (fetched.length === 0) return false;
         this.remoteModels = fetched;
         return true;
-      });
-      if (this.remoteModels !== void 0) return this.remoteModels;
+      }, options);
     }
+    if (this.remoteModels !== void 0) return this.remoteModels;
     return this.product.fallbackModels.map(fallbackToRemote);
   }
   inputModalitiesFor(model) {
     return model?.supportsImage === true ? ["text", "image"] : ["text"];
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    const all = await this.loadModels();
+    const all = await this.loadModels(options);
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? all : all.filter((model) => !disabled.has(model.id));
     return listed.map((model) => ({
@@ -44163,16 +44173,11 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     return source.map((model) => ({ id: model.id, name: model.name }));
   }
   /**
-   * 取远端模型目录；**失败时不把兜底表写进缓存**。
-   *
-   * ⚠ 原实现是 `this.remoteModels = fallback; return fallback` —— 把兜底表当成
-   * 「已加载」记下，于是一次瞬时失败会让该 provider **整个进程生命周期**都只剩
-   * 兜底模型（用户看不到自己的模型，且无从触发重试，只能重启）。
-   * 改为：只缓存**真实远端目录**，兜底表每次现算（纯本地、零成本），
-   * 并用 {@link RemoteCatalogGate} 的冷却挡住「每模型重试一次」的放大。
+   * 只缓存非空的远端目录，主动刷新失败时继续使用上一次成功结果。
+   * 从未成功时回退静态表，并由 {@link RemoteCatalogGate} 控制失败重试。
    */
-  async loadModels() {
-    if (this.remoteModels !== void 0) return this.remoteModels;
+  async loadModels(options = {}) {
+    if (!options.refreshRemote && this.remoteModels !== void 0) return this.remoteModels;
     const fetchRemote = this.options.fetchRemoteModels;
     if (fetchRemote !== void 0) {
       await this.catalogGate.run(async () => {
@@ -44180,17 +44185,17 @@ var RaccoonAdapter = class extends LlmAdapter8 {
         if (fetched.length === 0) return false;
         this.remoteModels = fetched;
         return true;
-      });
-      if (this.remoteModels !== void 0) return this.remoteModels;
+      }, options);
     }
+    if (this.remoteModels !== void 0) return this.remoteModels;
     return this.product.fallbackModels.map(fallbackToRemote2);
   }
   inputModalitiesFor(model) {
     return model?.supportsImage === true ? ["text", "image"] : ["text"];
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    const all = await this.loadModels();
+    const all = await this.loadModels(options);
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? all : all.filter((model) => !disabled.has(model.id));
     return listed.map((model) => ({
@@ -44655,6 +44660,8 @@ function parseCredential(value) {
 var CodeArtsAuth = class extends Service {
   /** 登录会话是否仍处于活跃状态；stop() 置 false，防止在途刷新回写已登出凭据。 */
   active = true;
+  /** 只复用当前账号的来源快照，并合并该账号同时发生的目录刷新。 */
+  catalogSources;
   /** 可注入 fetch；默认使用保留代理路由的独立签名传输。 */
   fetchImpl = directFetch;
   /**
@@ -45003,14 +45010,33 @@ var CodeArtsAuth = class extends Service {
    */
   async refreshModels(pool) {
     if (!this.active) return [];
-    const credential = await this.firstUsableCredential(pool);
-    if (credential === void 0) return [];
-    const models = await fetchCodeArtsRemoteModels(credential, this.fetchImpl);
-    if (models.length > 0) {
-      setMemoryCache(models);
-      saveModelsCache(models);
+    const selected = await this.firstUsableCredential(pool);
+    if (!this.active || selected === void 0) return [];
+    if (this.catalogSources?.accountId !== selected.accountId) {
+      this.catalogSources = { accountId: selected.accountId, sources: {} };
     }
-    return models;
+    const current = this.catalogSources;
+    if (current.pending !== void 0) return current.pending;
+    const pending = (async () => {
+      const models = await fetchCodeArtsRemoteModels(
+        selected.credential,
+        this.fetchImpl,
+        current.sources,
+        () => this.active && this.catalogSources === current
+      );
+      if (!this.active || this.catalogSources !== current) return [];
+      if (models.length > 0) {
+        setMemoryCache(models);
+        saveModelsCache(models);
+      }
+      return models;
+    })();
+    current.pending = pending;
+    try {
+      return await pending;
+    } finally {
+      if (current.pending === pending) current.pending = void 0;
+    }
   }
   /**
    * 取账号池里第一个**凭据可解析且含 AK/SK** 的账号凭据。
@@ -45024,7 +45050,7 @@ var CodeArtsAuth = class extends Service {
       const resolved = await this.ctx.credentials.resolve(credentialRef2(entry.credentialRef));
       if (!resolved) continue;
       const credential = parseCredential(resolved.value);
-      if (credential?.access_key_id && credential.secret_access_key) return credential;
+      if (credential?.access_key_id && credential.secret_access_key) return { accountId: entry.id, credential };
     }
     return void 0;
   }
@@ -45220,7 +45246,7 @@ var RefreshTokenExpiredError2 = class extends Error {
     this.name = "RefreshTokenExpiredError";
   }
 };
-async function fetchModels(credential, fetcher = fetch, signal, product = CODEBUDDY) {
+async function fetchModels(credential, fetcher = fetch, signal, product = CODEBUDDY, sources = {}) {
   if (credential.access_token.length === 0) return [];
   const headers = {
     ...credentialAuthHeaders(credential),
@@ -45232,28 +45258,23 @@ async function fetchModels(credential, fetcher = fetch, signal, product = CODEBU
     [HTTP_HEADER_PRODUCT]: BUDDY_DEPLOYMENT_TYPE,
     [HTTP_HEADER_PRODUCT_CODE]: product.productCode
   };
-  const scoped = await requestScopedModels(credential, headers, fetcher, signal, product);
-  if (scoped !== void 0) {
-    const config = await requestConfig(headers, fetcher, signal, product);
-    const merged = mergeRemoteModels(scoped, config.models);
-    return config.promotions.size === 0 ? merged : applyPromotions(merged, config.promotions);
-  }
-  const url = `${product.endpoint}${CONFIG_PATH}`;
-  try {
-    const { status, body } = await request("GET", url, headers, {
-      fetcher,
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      ...signal !== void 0 ? { signal } : {}
-    });
-    if (status !== 200) return [];
-    return parseModelsFromConfig(body);
-  } catch {
-    return [];
-  }
+  const [scoped, config] = await Promise.all([
+    requestScopedModels(credential, headers, fetcher, signal, product),
+    requestConfig(headers, fetcher, signal, product)
+  ]);
+  if (!scoped && config.models.length === 0) return [];
+  if (scoped) sources.scoped = scoped;
+  if (config.models.length > 0) sources.config = config.models;
+  const merged = scoped ? mergeRemoteModels(scoped, sources.config ?? []) : mergeRemoteModels(config.models, sources.scoped ?? []);
+  return config.promotions.size === 0 ? merged : applyPromotions(merged, config.promotions);
 }
 function mergeRemoteModels(primary, extra) {
   const known = new Set(primary.map((model) => model.id));
-  return [...primary, ...extra.filter((model) => !known.has(model.id))];
+  const selectable = new Set(extra.filter((model) => model.agentReferenced).map((model) => model.id));
+  return [
+    ...primary.map((model) => selectable.has(model.id) && !model.agentReferenced ? { ...model, agentReferenced: true } : model),
+    ...extra.filter((model) => !known.has(model.id))
+  ];
 }
 async function requestConfig(headers, fetcher, signal, product) {
   const empty = { models: [], promotions: /* @__PURE__ */ new Map() };
@@ -45378,6 +45399,7 @@ var BuddyAuth = class extends Service2 {
     this.product = product;
     this.credentialRefName = this.product.defaultCredentialRef;
   }
+  catalogSources;
   /** 本实例所属的产品配置（CodeBuddy 或 WorkBuddy）。 */
   product;
   /**
@@ -45654,8 +45676,8 @@ var BuddyAuth = class extends Service2 {
     return credential === void 0 ? true : isExpired(credential);
   }
   /**
-   * GET /v3/config → 获取远端模型列表（craft agent 的 models）。
-   * 失败或未登录时返回空数组（调用方回退到内置列表）。
+   * 合并企业目录和 /v3/config 的模型。未登录或两端都失败时返回空数组，
+   * 调用方继续使用上次成功的清单或内置列表。
    *
    * 优先使用账号池中的可用账号；无账号池或池为空时回退到固定凭据 ref。
    *
@@ -45667,7 +45689,11 @@ var BuddyAuth = class extends Service2 {
   async fetchModels(pool) {
     if (pool) {
       const available2 = await pool.getAvailableAccount(this.product.id, "");
-      if (available2) return fetchModels(available2.credential, this.fetchImpl, void 0, this.product);
+      if (available2) {
+        const accountId = available2.entry.id;
+        if (this.catalogSources?.accountId !== accountId) this.catalogSources = { accountId, sources: {} };
+        return fetchModels(available2.credential, this.fetchImpl, void 0, this.product, this.catalogSources.sources);
+      }
     }
     const resolved = await this.ctx.credentials.resolve(credentialRef3(this.credentialRefName));
     if (!resolved) return [];
@@ -47678,9 +47704,9 @@ var TraeAuth = class _TraeAuth extends Service5 {
    * resolved from store」）。真正需要关注的失败（HTTP 非 2xx、网络异常）
    * 才记录。
    */
-  async fetchModels(pool) {
+  async fetchModels(pool, refreshRemote = false) {
     const cached2 = this.modelsCache;
-    if (cached2 !== void 0 && Date.now() - cached2.at < _TraeAuth.MODELS_CACHE_TTL_MS) {
+    if (!refreshRemote && cached2 !== void 0 && Date.now() - cached2.at < _TraeAuth.MODELS_CACHE_TTL_MS) {
       return cached2.models;
     }
     const models = await this.fetchModelsUncached(pool);
@@ -55942,16 +55968,11 @@ var ZcodeAdapter = class extends LlmAdapter9 {
     return source.map((model) => ({ id: model.id, name: model.name }));
   }
   /**
-   * 取远端模型目录；**失败时不把兜底表写进缓存**。
-   *
-   * ⚠ 原实现是 `this.remoteModels = fallback; return fallback` —— 把兜底表当成
-   * 「已加载」记下，于是一次瞬时失败会让该 provider **整个进程生命周期**都只剩
-   * 兜底模型（用户看不到自己的模型，且无从触发重试，只能重启）。
-   * 改为：只缓存**真实远端目录**，兜底表每次现算（纯本地、零成本），
-   * 并用 {@link RemoteCatalogGate} 的冷却挡住「每模型重试一次」的放大。
+   * 只缓存非空的远端目录，主动刷新失败时继续使用上一次成功结果。
+   * 从未成功时回退静态表，并由 {@link RemoteCatalogGate} 控制失败重试。
    */
-  async loadModels() {
-    if (this.remoteModels !== void 0) return this.remoteModels;
+  async loadModels(options = {}) {
+    if (!options.refreshRemote && this.remoteModels !== void 0) return this.remoteModels;
     const fetchRemote = this.options.fetchRemoteModels;
     if (fetchRemote !== void 0) {
       await this.catalogGate.run(async () => {
@@ -55959,9 +55980,9 @@ var ZcodeAdapter = class extends LlmAdapter9 {
         if (fetched.length === 0) return false;
         this.remoteModels = fetched;
         return true;
-      });
-      if (this.remoteModels !== void 0) return this.remoteModels;
+      }, options);
     }
+    if (this.remoteModels !== void 0) return this.remoteModels;
     return this.product.fallbackModels.map(fallbackToRemote3);
   }
   inputModalitiesFor(model) {
@@ -55982,10 +56003,10 @@ var ZcodeAdapter = class extends LlmAdapter9 {
       return false;
     }
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await this.ready()) return [];
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    const all = await this.loadModels();
+    const all = await this.loadModels(options);
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? all : all.filter((model) => !disabled.has(model.id));
     return listed.map((model) => ({
@@ -60954,6 +60975,8 @@ function utc8DateString(nowMs = Date.now()) {
 var DSH_CHANNEL_PACK_AUTO_CHECKIN_DELAY_MS = "DSH_CHANNEL_PACK_AUTO_CHECKIN_DELAY_MS";
 var AUTO_CHECKIN_DELAY_MS = 3e4;
 var AUTO_CHECKIN_INTERVAL_MS = 36e5;
+var AUTO_CHECKIN_TICK_MS = 150 * 60 * 1e3;
+var AUTO_CHECKIN_RETRY_MS = 60 * 60 * 1e3;
 function autoCheckinDelayMs(env = process.env) {
   const raw = env[DSH_CHANNEL_PACK_AUTO_CHECKIN_DELAY_MS];
   if (typeof raw !== "string" || raw.trim().length === 0) return AUTO_CHECKIN_DELAY_MS;
@@ -61055,6 +61078,8 @@ function createAutoCheckin(deps) {
   let running2 = false;
   let inflight = null;
   let pending = null;
+  let tick = null;
+  let lastAttemptAt = doc.lastAt;
   const today = () => utc8DateString(now());
   function state() {
     return {
@@ -61070,6 +61095,7 @@ function createAutoCheckin(deps) {
     };
   }
   async function performRun() {
+    lastAttemptAt = now();
     const totals = emptyTotals2();
     let providers = [];
     try {
@@ -61125,8 +61151,20 @@ function createAutoCheckin(deps) {
     }
     if (!shouldMarkToday(totals)) {
       deps.warn?.(
-        `[channel-pack] \u81EA\u52A8\u7B7E\u5230\u672A\u8BB0\u5165\u4ECA\u65E5\uFF08\u4E0B\u6B21\u542F\u52A8\u4F1A\u91CD\u8BD5\uFF09\uFF1A${describeRun(totals)}`
+        `[channel-pack] \u81EA\u52A8\u7B7E\u5230\u672A\u8BB0\u5165\u4ECA\u65E5\uFF08\u4E0B\u6B21\u5DE1\u68C0\u4F1A\u91CD\u8BD5\uFF09\uFF1A${describeRun(totals)}`
       );
+      doc = {
+        ...doc,
+        lastResult: describeRun(totals),
+        lastAt: now(),
+        channels,
+        dismissedRunAt: 0
+      };
+      try {
+        await deps.store.save(doc);
+      } catch (error) {
+        deps.warn?.(`[channel-pack] \u81EA\u52A8\u7B7E\u5230\u7ED3\u679C\u5199\u5165\u5931\u8D25: ${String(error)}`);
+      }
       return;
     }
     doc = {
@@ -61180,19 +61218,28 @@ function createAutoCheckin(deps) {
      * 当天签到过之后其余轮次都是空转；跨天、或某天失败没记入时，下一轮自动补上。
      */
     start() {
-      if (pending !== null) return;
+      if (pending !== null || tick !== null) return;
       const interval = deps.intervalMs ?? AUTO_CHECKIN_INTERVAL_MS;
-      const tick = () => {
+      const runRound = () => {
         void runIfDue();
-        pending = (deps.schedule ?? defaultSchedule)(tick, interval);
+        pending = (deps.schedule ?? defaultSchedule)(runRound, interval);
       };
       const first = deps.delayMs ?? autoCheckinDelayMs();
       if (first <= 0) {
         pending = null;
-        tick();
-        return;
+        runRound();
+      } else {
+        pending = (deps.schedule ?? defaultSchedule)(runRound, first);
       }
-      pending = (deps.schedule ?? defaultSchedule)(tick, first);
+      const tickMs = deps.tickMs ?? AUTO_CHECKIN_TICK_MS;
+      if (tickMs > 0) {
+        tick = (deps.scheduleTick ?? defaultScheduleTick)(() => {
+          if (doc.lastDate !== "" && doc.lastDate === today()) return;
+          const attemptedToday = lastAttemptAt > 0 && utc8DateString(lastAttemptAt) === today();
+          if (attemptedToday && now() - lastAttemptAt < AUTO_CHECKIN_RETRY_MS) return;
+          void runIfDue();
+        }, tickMs);
+      }
     },
     runIfDue,
     async dismiss() {
@@ -61207,6 +61254,8 @@ function createAutoCheckin(deps) {
     stop() {
       pending?.cancel();
       pending = null;
+      tick?.cancel();
+      tick = null;
     }
   };
 }
@@ -61214,6 +61263,11 @@ function defaultSchedule(fn, ms) {
   const timer = setTimeout(fn, ms);
   timer.unref?.();
   return { cancel: () => clearTimeout(timer) };
+}
+function defaultScheduleTick(fn, ms) {
+  const timer = setInterval(fn, ms);
+  timer.unref?.();
+  return { cancel: () => clearInterval(timer) };
 }
 
 // vendor/channel-pack/src/channel-pack-rpc.ts
@@ -62945,7 +62999,10 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
           const values2 = await collectCreditBalances(accounts, GEMINI, {
             resolve: (ref) => ctx.credentials.resolve(ref),
             fetchBalanceDetailed: async (credential) => {
-              const { balance, error, tier } = await fetchGeminiCreditBalance(credential, GEMINI, { force: req.force === true });
+              const { balance, error, tier } = await fetchGeminiCreditBalance(credential, GEMINI, {
+                force: req.force === true,
+                ...config.fetcher === void 0 ? {} : { fetcher: config.fetcher }
+              });
               const extra = tier === void 0 ? void 0 : { accountTier: { label: tier.label, title: `${tier.name}\uFF08${tier.id}\uFF09` } };
               return {
                 balance,
@@ -67167,16 +67224,11 @@ var MinimaxAdapter = class extends LlmAdapter11 {
     return { id, name: this.product.displayName };
   }
   /**
-   * 取远端模型目录；**失败时不把兜底表写进缓存**。
-   *
-   * ⚠ 原实现是 `this.remoteModels = fallback; return fallback` —— 把兜底表当成
-   * 「已加载」记下，于是一次瞬时失败会让该 provider **整个进程生命周期**都只剩
-   * 兜底模型（用户看不到自己的模型，且无从触发重试，只能重启）。
-   * 改为：只缓存**真实远端目录**，兜底表每次现算（纯本地、零成本），
-   * 并用 {@link RemoteCatalogGate} 的冷却挡住「每模型重试一次」的放大。
+   * 只缓存非空的远端目录，主动刷新失败时继续使用上一次成功结果。
+   * 从未成功时回退静态表，并由 {@link RemoteCatalogGate} 控制失败重试。
    */
-  async loadModels() {
-    if (this.remoteModels !== void 0) return this.remoteModels;
+  async loadModels(options = {}) {
+    if (!options.refreshRemote && this.remoteModels !== void 0) return this.remoteModels;
     const fetchRemote = this.options.fetchRemoteModels;
     if (fetchRemote !== void 0) {
       await this.catalogGate.run(async () => {
@@ -67184,9 +67236,9 @@ var MinimaxAdapter = class extends LlmAdapter11 {
         if (fetched.length === 0) return false;
         this.remoteModels = fetched;
         return true;
-      });
-      if (this.remoteModels !== void 0) return this.remoteModels;
+      }, options);
     }
+    if (this.remoteModels !== void 0) return this.remoteModels;
     return minimaxFallbackEntries(this.product);
   }
   /**
@@ -67221,9 +67273,9 @@ var MinimaxAdapter = class extends LlmAdapter11 {
   inputModalitiesFor(entry) {
     return entry?.supportsImage === true ? ["text", "image"] : ["text"];
   }
-  async listModels(_provider) {
+  async listModels(_provider, options = {}) {
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return [];
-    const all = await this.loadModels();
+    const all = await this.loadModels(options);
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id);
     const listed = disabled === void 0 || disabled.size === 0 ? all : all.filter((model) => !disabled.has(model.id));
     return listed.map((model) => ({
@@ -69318,7 +69370,7 @@ function apply(ctx, config = {}) {
       if (available2) await trae.refreshAccountCredential(available2.entry.credentialRef, pool, available2.entry.id);
       else await trae.refresh();
     },
-    fetchRemoteModels: () => trae.fetchModels(pool),
+    fetchRemoteModels: (refreshRemote) => trae.fetchModels(pool, refreshRemote),
     // 图片字节桥接：TRAE 上游**支持图片**（见 Issue #IKHDKC 的实测记录），
     // 但模态按模型判定（远端 `display_config.multimodal`），故这里只负责读字节。
     readImage: makeReadImage(ctx),
@@ -69962,7 +70014,9 @@ function apply(ctx, config = {}) {
   });
   registerChannelPackRpc(ctx, pool, service, buddy, workbuddy, lobsterai, qoder, qoderCn, trae, cline, loomy, raccoon, minimax, zcode, gemini, modelAdapters, {
     ...config,
-    codeartsFetcher: signedNetwork.fetch
+    codeartsFetcher: signedNetwork.fetch,
+    // ⚠️ 配额等附属查询必须复用同一出口；省略会让 gemini-credits 回落到裸 fetch。
+    fetcher: network.fetch
   });
   mountOpenAiGateway(ctx, pool);
   installLoopResume(ctx);

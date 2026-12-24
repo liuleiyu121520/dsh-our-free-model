@@ -118,19 +118,72 @@ export function Smart({ host, active }: { summary: Summary; stats: unknown; host
   const [showUnavailable, setShowUnavailable] = useState(false)
   const [busyCandidate, setBusyCandidate] = useState<string | undefined>(undefined)
   const dirty = useRef(false)
+  const refreshState = useRef({
+    hasView: false,
+    active: false,
+    sequence: 0,
+    pendingRead: 0,
+    mutations: 0,
+    deferred: undefined as 'silent' | 'report' | undefined,
+  }).current
 
-  const load = useCallback(async () => {
-    setLoading(true); setError('')
+  const load = useCallback(async ({ silent = false, allowOverlap = false, reportError = !silent }: {
+    silent?: boolean; allowOverlap?: boolean; reportError?: boolean
+  } = {}) => {
+    if (refreshState.mutations > 0) {
+      if (reportError || refreshState.deferred === undefined) refreshState.deferred = reportError ? 'report' : 'silent'
+      return
+    }
+    // 周期读取不与已有读取叠加。切回页面时允许重新读取，旧结果由序号丢弃。
+    if (silent && !allowOverlap && refreshState.pendingRead !== 0) return
+    const sequence = ++refreshState.sequence
+    refreshState.pendingRead = sequence
+    if (!silent) { setLoading(true); setError('') }
     try {
       const next = await host.smartState()
+      if (!refreshState.active || sequence !== refreshState.sequence || refreshState.mutations > 0) return
+      refreshState.hasView = true
       setView(next)
       if (!dirty.current) setDraft(next.pool)
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '读取智能调度状态失败，请重试。')
-    } finally { setLoading(false) }
-  }, [host])
+      if (reportError && refreshState.active && sequence === refreshState.sequence && refreshState.mutations === 0) {
+        const message = reason instanceof Error ? reason.message : '读取智能调度状态失败，请重试。'
+        setError(previous => previous || message)
+      }
+    } finally {
+      if (refreshState.pendingRead === sequence) refreshState.pendingRead = 0
+      if (!silent && refreshState.active && sequence === refreshState.sequence) setLoading(false)
+    }
+  }, [host, refreshState])
 
-  useEffect(() => { if (active && !view) void load() }, [active, view, load])
+  useEffect(() => {
+    refreshState.active = active
+    if (!active) return
+    // 每次进入都读取，后续只在页面可见时静默更新，不覆盖用户编辑中的草稿。
+    void load({ silent: refreshState.hasView, allowOverlap: true })
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load({ silent: true })
+    }, 30_000)
+    return () => {
+      refreshState.active = false
+      refreshState.sequence++
+      window.clearInterval(timer)
+      setLoading(false)
+    }
+  }, [active, load, refreshState])
+
+  const beginMutation = () => {
+    refreshState.mutations++
+    refreshState.sequence++
+    setLoading(false)
+  }
+  const endMutation = async () => {
+    refreshState.mutations--
+    if (refreshState.mutations !== 0 || refreshState.deferred === undefined) return
+    const reportError = refreshState.deferred === 'report'
+    refreshState.deferred = undefined
+    if (refreshState.active) await load({ silent: true, allowOverlap: true, reportError })
+  }
 
   const statusList = view?.statuses
   // 候选默认过滤已停用（FR-16.1）：停用条目不参与调度，不占候选位；恢复路径 =
@@ -176,28 +229,32 @@ export function Smart({ host, active }: { summary: Summary; stats: unknown; host
   // 成功后重读调度状态——停用的条目不再进入候选与调度，启用即恢复。
   const toggleDisabled = async (candidate: SmartCandidate, disabled: boolean) => {
     if (busyCandidate !== undefined) return
+    beginMutation()
     setBusyCandidate(candidate.id)
     setError('')
     try {
       await host.setModelDisabled(candidate.provider, candidate.model, disabled)
-      await load()
+      refreshState.deferred = 'report'
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '更新模型启停失败，请重试。')
     } finally {
+      await endMutation()
       setBusyCandidate(undefined)
     }
   }
   const save = async () => {
+    beginMutation()
     setSaving(true); setError('')
     try {
       const next = await host.saveSmartPool(draft)
       dirty.current = false
+      refreshState.hasView = true
       setView(next)
       setDraft(next.pool)
       showToast('调度池已保存，顺序与勾选已持久化。')
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '保存调度池失败，请重试。')
-    } finally { setSaving(false) }
+    } finally { setSaving(false); await endMutation() }
   }
   const revert = () => {
     dirty.current = false

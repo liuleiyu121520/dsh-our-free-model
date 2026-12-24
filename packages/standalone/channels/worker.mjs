@@ -66,7 +66,7 @@ const ctx = {
       }
     },
     listProviders() { return [...adapters.keys()].map(id => ({ id })) },
-    async listModels(provider) { return await adapters.get(provider)?.listModels(provider) ?? [] },
+    async listModels(provider, options) { return await adapters.get(provider)?.listModels(provider, options) ?? [] },
     async resolveModel(provider, model, signal) {
       const adapter = adapters.get(provider)
       if (!adapter) throw Object.assign(new Error('渠道不存在'), { statusCode: 404 })
@@ -82,14 +82,16 @@ const ctx = {
   },
 }
 
-async function models() {
+async function models(refreshRemote) {
   const sources = Object.fromEntries([...adapters.keys()].map(provider => [provider, { ok: false, count: 0 }]))
+  const stale = new Set()
   const onError = (provider, error) => logger.warn(`${provider} 模型目录读取失败：${error.message}`)
   const groups = (await Promise.all([...adapters.keys()].map(provider => collectGatewayModels({
     listProviders: () => [{ id: provider }],
-    listModels: id => ctx.llm.listModels(id),
+    listModels: id => ctx.llm.listModels(id, { refreshRemote, onRefreshFailed: () => stale.add(id) }),
   }, onError)))).flat()
-  for (const { provider, models } of groups) sources[provider] = { ok: true, count: models.length }
+  for (const { provider, models } of groups) sources[provider] = { ok: !stale.has(provider), count: models.length }
+  for (const provider of stale) logger.warn(`${provider} 未取得新模型清单，继续使用已有清单`)
   const infos = new Map()
   const views = await collectGatewayEffortViews({
     async resolveModelInfo(provider, model) {
@@ -179,7 +181,7 @@ parentPort.on('message', async message => {
   controllers.set(id, controller)
   try {
     if (closed) throw new Error('渠道已停止')
-    if (type === 'models') send({ type: 'result', id, value: await models() })
+    if (type === 'models') send({ type: 'result', id, value: await models(message.refreshRemote === true) })
     else if (type === 'rpc') send({ type: 'result', id, value: await rpc(message.call, controller.signal) })
     else if (type === 'complete') { await complete(message.request, id, controller.signal); send({ type: 'result', id }) }
     else throw new Error('未知渠道操作')

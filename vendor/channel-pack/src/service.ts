@@ -57,6 +57,8 @@ import {
   fetchCodeArtsRemoteModels,
   saveModelsCache,
   setMemoryCache,
+  type CodeArtsCatalogSources,
+  type RemoteModel,
 } from './models.js'
 
 /**
@@ -121,6 +123,8 @@ function parseCredential(value: string): CodeArtsCredential | undefined {
 export class CodeArtsAuth extends Service {
   /** 登录会话是否仍处于活跃状态；stop() 置 false，防止在途刷新回写已登出凭据。 */
   private active = true
+  /** 只复用当前账号的来源快照，并合并该账号同时发生的目录刷新。 */
+  private catalogSources?: { accountId: string; sources: CodeArtsCatalogSources; pending?: Promise<RemoteModel[]> }
   /** 可注入 fetch；默认使用保留代理路由的独立签名传输。 */
   private fetchImpl: typeof fetch = directFetch
   /**
@@ -531,14 +535,30 @@ export class CodeArtsAuth extends Service {
    */
   async refreshModels(pool: AccountPool): Promise<Array<{ id: string; name: string }>> {
     if (!this.active) return []
-    const credential = await this.firstUsableCredential(pool)
-    if (credential === undefined) return []
-    const models = await fetchCodeArtsRemoteModels(credential, this.fetchImpl)
-    if (models.length > 0) {
-      setMemoryCache(models)
-      saveModelsCache(models)
+    const selected = await this.firstUsableCredential(pool)
+    if (!this.active || selected === undefined) return []
+    if (this.catalogSources?.accountId !== selected.accountId) {
+      this.catalogSources = { accountId: selected.accountId, sources: {} }
     }
-    return models
+    const current = this.catalogSources
+    if (current.pending !== undefined) return current.pending
+    const pending = (async () => {
+      const models = await fetchCodeArtsRemoteModels(
+        selected.credential, this.fetchImpl, current.sources,
+        () => this.active && this.catalogSources === current,
+      )
+      // 账号已切换或服务已停止时，不能让旧结果覆盖当前快照。
+      if (!this.active || this.catalogSources !== current) return []
+      if (models.length > 0) {
+        setMemoryCache(models)
+        saveModelsCache(models)
+      }
+      return models
+    })()
+    current.pending = pending
+    try { return await pending } finally {
+      if (current.pending === pending) current.pending = undefined
+    }
   }
 
   /**
@@ -548,12 +568,12 @@ export class CodeArtsAuth extends Service {
    * `getAvailableAccount` 不适合这里：它会按 `enabled` 与限流状态过滤，而
    * 「拉模型目录」既不需要账号处于启用状态、也与限流无关。
    */
-  private async firstUsableCredential(pool: AccountPool): Promise<CodeArtsCredential | undefined> {
+  private async firstUsableCredential(pool: AccountPool): Promise<{ accountId: string; credential: CodeArtsCredential } | undefined> {
     for (const entry of pool.listAccountsByProvider('codearts')) {
       const resolved = await this.ctx.credentials.resolve(credentialRef(entry.credentialRef))
       if (!resolved) continue
       const credential = parseCredential(resolved.value)
-      if (credential?.access_key_id && credential.secret_access_key) return credential
+      if (credential?.access_key_id && credential.secret_access_key) return { accountId: entry.id, credential }
     }
     return undefined
   }

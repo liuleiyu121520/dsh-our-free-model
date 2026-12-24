@@ -25,7 +25,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import { AccountPool, providerCatalogVisible } from './account-pool.js'
 import { nextUtc8DayStartMs } from './model-queue.js'
-import { RemoteCatalogGate } from './remote-catalog-gate.js'
+import { RemoteCatalogGate, type CatalogReadOptions } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import {
   isLoomyChatModel,
@@ -269,16 +269,11 @@ export class LoomyAdapter extends LlmAdapter {
   }
 
   /**
-   * 取远端模型目录；**失败时不把兜底表写进缓存**。
-   *
-   * ⚠ 原实现是 `this.remoteModels = fallback; return fallback` —— 把兜底表当成
-   * 「已加载」记下，于是一次瞬时失败会让该 provider **整个进程生命周期**都只剩
-   * 兜底模型（用户看不到自己的模型，且无从触发重试，只能重启）。
-   * 改为：只缓存**真实远端目录**，兜底表每次现算（纯本地、零成本），
-   * 并用 {@link RemoteCatalogGate} 的冷却挡住「每模型重试一次」的放大。
+   * 只缓存非空的远端目录，主动刷新失败时继续使用上一次成功结果。
+   * 从未成功时回退静态表，并由 {@link RemoteCatalogGate} 控制失败重试。
    */
-  private async loadModels(): Promise<LoomyRemoteModel[]> {
-    if (this.remoteModels !== undefined) return this.remoteModels
+  private async loadModels(options: CatalogReadOptions = {}): Promise<LoomyRemoteModel[]> {
+    if (!options.refreshRemote && this.remoteModels !== undefined) return this.remoteModels
     const fetchRemote = this.options.fetchRemoteModels
     if (fetchRemote !== undefined) {
       await this.catalogGate.run(async () => {
@@ -286,9 +281,9 @@ export class LoomyAdapter extends LlmAdapter {
         if (fetched.length === 0) return false
         this.remoteModels = fetched
         return true
-      })
-      if (this.remoteModels !== undefined) return this.remoteModels
+      }, options)
     }
+    if (this.remoteModels !== undefined) return this.remoteModels
     return this.product.fallbackModels.map(fallbackToRemote)
   }
 
@@ -296,13 +291,13 @@ export class LoomyAdapter extends LlmAdapter {
     return model?.supportsImage === true ? ['text', 'image'] : ['text']
   }
 
-  async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
+  async listModels(_provider: string, options: CatalogReadOptions = {}): Promise<readonly LlmModelInfo[]> {
     // ⚠️ 无已登录账号时返回 `[]` → DSH 的 buildModelCatalog 把整个 provider
     // 分组隐藏。**必须返回空数组而不能抛错**（抛错会被归入 catalog 的
     // failures，界面上反而多一条 provider 报错）。
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return []
 
-    const all = await this.loadModels()
+    const all = await this.loadModels(options)
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id)
     const listed = disabled === undefined || disabled.size === 0
       ? all

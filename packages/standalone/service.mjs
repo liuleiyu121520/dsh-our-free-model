@@ -394,7 +394,10 @@ export async function startStandalone({
       },
       async refreshCatalog(options) {
         if (stopped) return
-        const [result, channelResult] = await Promise.all([core.refreshCatalog(options), channels.refresh(options).catch(error => { if (!stopped) throw error })])
+        const [result, channelResult] = await Promise.all([
+          core.refreshCatalog(options),
+          channels.refresh({ ...options, refreshRemote: true }).catch(error => { if (!stopped) throw error }),
+        ])
         if (options?.report) return { ...result, sources: { ...result.sources, ...channelResult?.sources } }
       },
     }
@@ -451,12 +454,16 @@ export async function startStandalone({
       timer = setTimeout(() => { void refreshModels() }, (Number.isFinite(minutes) && minutes > 0 ? Math.max(1, minutes) : 15) * 60_000)
       timer.unref?.()
     }
-    function refreshModels(force = false) {
+    function refreshModels(startup = false) {
       if (refreshInFlight) return refreshInFlight
       // Automatic availability probing is disabled by owner policy: periodic and
       // boot refreshes only reload the listing. The management "probe" action
       // still asks for an explicit probe through the runtime API.
-      refreshInFlight = runtime.refreshCatalog({ probe: false, force })
+      // 渠道在 Worker 启动时已开始首次拉取，避免快速响应的渠道在启动时重复请求。
+      const task = startup
+        ? Promise.all([core.refreshCatalog({ probe: false }), channels.ready])
+        : runtime.refreshCatalog({ probe: false })
+      refreshInFlight = task
         .catch(error => {
           if (!stopped) logger.warn?.(`our-free-model standalone: catalog refresh failed (${error?.message ?? error})`)
         })
@@ -464,7 +471,7 @@ export async function startStandalone({
       return refreshInFlight
     }
     // 启动与周期刷新只更新清单，不自动探测；手动“探测可用性”仍走运行时 API。
-    const ready = Promise.all([channels.ready, refresh ? refreshModels(false) : Promise.resolve()])
+    const ready = refresh ? refreshModels(true) : channels.ready
     const handle = {
       product: PRODUCT, version: VERSION, dataDir,
       url: `http://${host === '::1' ? '[::1]' : host}:${listener.port}`,

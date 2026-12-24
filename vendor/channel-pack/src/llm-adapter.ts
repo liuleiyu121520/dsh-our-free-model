@@ -7,7 +7,7 @@ import {
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { AccountPool, providerCatalogVisible } from './account-pool.js'
-import { RemoteCatalogGate } from './remote-catalog-gate.js'
+import { RemoteCatalogGate, type CatalogReadOptions } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import { nextUtc8DayStartMs } from './model-queue.js'
 import { isCodeArtsBenefitModel } from './models.js'
@@ -933,9 +933,9 @@ export class CodeArtsAdapter extends LlmAdapter {
    * 懒加载远端模型目录。resolveModel 可能先于 listModels 被调用
    * （如直接进入会话），此时同样触发远端拉取。
    */
-  private async ensureRemoteModels(): Promise<void> {
+  private async ensureRemoteModels(options: CatalogReadOptions = {}): Promise<void> {
     const fetchRemote = this.options.fetchRemoteModels
-    if (this.remoteModels !== undefined || fetchRemote === undefined) return
+    if (fetchRemote === undefined || (!options.refreshRemote && this.remoteModels !== undefined)) return
     await this.catalogGate.run(async () => {
       const models = await fetchRemote()
       // 空目录同样算「没拿到」：既不应落缓存（否则再也拉不回来），
@@ -943,7 +943,7 @@ export class CodeArtsAdapter extends LlmAdapter {
       if (models.length === 0) return false
       this.remoteModels = models
       return true
-    })
+    }, options)
   }
 
   /**
@@ -963,7 +963,7 @@ export class CodeArtsAdapter extends LlmAdapter {
       .map((m) => ({ id: m.id, name: m.name }))
   }
 
-  async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
+  async listModels(_provider: string, options: CatalogReadOptions = {}): Promise<readonly LlmModelInfo[]> {
     // ⚠️ 没有任何已登录账号时返回空数组 → DSH 的 `buildModelCatalog` 把整个
     // provider 分组隐藏（它显式 `.filter(group => group.models.length > 0)`）。
     // ⚠️ 必须返回 `[]` 而**不能抛错**（抛错会被归入 catalog 的 `failures`，
@@ -980,7 +980,7 @@ export class CodeArtsAdapter extends LlmAdapter {
     // 必须 await：ensureRemoteModels 是异步的，早期实现用 `void` 丢弃 Promise，
     // 冷缓存时远端目录尚未落地就走静态兜底表，模型选择器会短暂显示错误的
     // 模型集合（Channel Pack 的模型开关也据此渲染，会造成"关掉的模型又冒出来"）。
-    await this.ensureRemoteModels()
+    await this.ensureRemoteModels(options)
     const visible = this.listAllModels()
     // 用户在 Channel Pack 关闭的模型（黑名单制：不在表里即默认打开）。
     // 只影响此处对外播报的模型目录，不改变 resolveModel/stream 的路由能力

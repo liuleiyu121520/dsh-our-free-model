@@ -349,20 +349,19 @@ export class RefreshTokenExpiredError extends Error {
   }
 }
 
-/**
- * GET /v3/config → 获取远端模型列表（craft agent 的 models）。
- *
- * 失败时返回空数组（调用方回退到内置列表）。
- *
- * `product` 放在参数列表**末尾**（默认 CodeBuddy）：它决定 X-Product-Code
- * 与 User-Agent 两个身份标识。**必须**由调用方传入，否则 WorkBuddy 会发出
- * `X-Product-Code: codebuddy` 的请求。
- */
+/** 仅在同一个产品、同一个账号内复用各端点的上次成功目录。 */
+export interface BuddyCatalogSources {
+  scoped?: BuddyRemoteModel[]
+  config?: BuddyRemoteModel[]
+}
+
+/** 拉取企业目录与配置目录，按产品指定域名和请求头。两端都不可用时返回空数组。 */
 export async function fetchModels(
   credential: BuddyCredential,
   fetcher: typeof fetch = fetch,
   signal?: AbortSignal,
   product: BuddyProduct = CODEBUDDY,
+  sources: BuddyCatalogSources = {},
 ): Promise<BuddyRemoteModel[]> {
   if (credential.access_token.length === 0) return []
   const headers: Record<string, string> = {
@@ -376,55 +375,26 @@ export async function fetchModels(
     [HTTP_HEADER_PRODUCT_CODE]: product.productCode,
   }
 
-  // 第一优先：企业模型端点（/console/enterprises/{scope}/models）。
-  //
-  // 这条路径才是 IDE 与 Web 版实际使用的模型来源 —— 它对个人账号用字面量
-  // `personal` 作为 {scope}，返回**完整的模型元数据**（maxInputTokens、
-  // reasoning.supportedEfforts、credits 等）以及各 agent 引用的模型清单，
-  // 其中包含 /v3/config 完全没有的模型（如 gpt-5.6-sol / gpt-6-astra）。
-  //
-  // 注意：该端点的授权作用域可能比 CLI token 更严（实测同一 token 有时
-  // 返回 500 或空列表），故失败时回退到 /v3/config，仍失败则由调用方回退
-  // 静态目录。三层回退保证任何一层可用都能给出模型列表。
-  const scoped = await requestScopedModels(credential, headers, fetcher, signal, product)
-  if (scoped !== undefined) {
-    // ⚠️ **两个端点下发的模型 id 集合不同，必须取并集。**
-    //
-    // 实测（2026-09-21，账号 3C656A62）：
-    //   scoped    → `hy4-preview`、`hy4-preview-x`（30 个模型）
-    //   /v3/config→ **`hy4-preview-f`**（22 个模型）
-    // 而「限时免费」促销的 `modelIds` 只写着 `["hy4-preview-f"]`
-    // —— 挂在我们**没有采用**的那个 id 上。
-    //
-    // 早期实现只返回 scoped，于是该促销永远对不上，界面显示 `x0.29`
-    // 而 IDE 显示免费（用户报障「hy4 preview 现在 ide 是免费我们还是 0.29」）。
-    //
-    // 故这里补取 `/v3/config` 并**合并两个端点的模型**（同 id 以 scoped 为准，
-    // 它带更完整的元数据），同时取其促销表。任何失败都不影响模型列表 ——
-    // 促销与补充模型都只是增强。
-    const config = await requestConfig(headers, fetcher, signal, product)
-    const merged = mergeRemoteModels(scoped, config.models)
-    return config.promotions.size === 0 ? merged : applyPromotions(merged, config.promotions)
-  }
+  // 两个接口各有独有模型。并行获取，避免两个 60 秒超时叠加拖垮整轮目录刷新。
+  const [scoped, config] = await Promise.all([
+    requestScopedModels(credential, headers, fetcher, signal, product),
+    requestConfig(headers, fetcher, signal, product),
+  ])
+  if (!scoped && config.models.length === 0) return []
 
-  // 第二优先：/v3/config（结果同样是 data.models / data.agents 结构）
-  const url = `${product.endpoint}${CONFIG_PATH}`
-  try {
-    const { status, body } = await request('GET', url, headers, {
-      fetcher, timeoutMs: REQUEST_TIMEOUT_MS, ...signal !== undefined ? { signal } : {},
-    })
-    if (status !== 200) return []
-    return parseModelsFromConfig(body)
-  } catch {
-    return []
-  }
+  // 单端失败仅补回该来源的模型，新响应优先。促销按本轮配置计算。
+  if (scoped) sources.scoped = scoped
+  if (config.models.length > 0) sources.config = config.models
+  const merged = scoped
+    ? mergeRemoteModels(scoped, sources.config ?? [])
+    : mergeRemoteModels(config.models, sources.scoped ?? [])
+  return config.promotions.size === 0 ? merged : applyPromotions(merged, config.promotions)
 }
 
 /**
  * 按 id 合并两个端点的模型列表。
  *
- * 同名 id 以 **`primary`（scoped 端点）为准** —— 它带更完整的元数据，
- * 且与既有策略一致（「采信实际命中的那个端点，不做跨端点取大」）。
+ * 同名 id 优先采用本轮成功的响应，均成功时优先采用元数据更完整的 scoped。
  * `extra` 里 primary 没有的 id **追加在后**，从而既保留主目录的顺序与权威性，
  * 又不会丢掉只在另一个端点下发的变体（如 `hy4-preview-f`）。
  */
@@ -433,7 +403,14 @@ function mergeRemoteModels(
   extra: readonly BuddyRemoteModel[],
 ): BuddyRemoteModel[] {
   const known = new Set(primary.map((model) => model.id))
-  return [...primary, ...extra.filter((model) => !known.has(model.id))]
+  // 同 ID 采用主目录元数据，任一端点声明的可选性都要保留。
+  const selectable = new Set(extra.filter(model => model.agentReferenced).map(model => model.id))
+  return [
+    ...primary.map(model => selectable.has(model.id) && !model.agentReferenced
+      ? { ...model, agentReferenced: true as const }
+      : model),
+    ...extra.filter(model => !known.has(model.id)),
+  ]
 }
 
 /** `/v3/config` 的解析结果：模型 + 促销表。 */

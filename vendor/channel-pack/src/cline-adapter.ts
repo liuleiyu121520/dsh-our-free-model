@@ -40,13 +40,14 @@ import {
   parseClineRateLimitHint,
   recordsClineRateLimit,
 } from './cline-rate-limit.js'
-import { RemoteCatalogGate } from './remote-catalog-gate.js'
+import { RemoteCatalogGate, type CatalogReadOptions } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import { isClineExpired, clineHeaders, type ClineCredential } from './cline.js'
 import {
   clineDisplayName,
   hasClineRemoteModels,
   loadClineModels,
+  mergeClineModels,
   type ClineModel,
   type ClineRemoteModels,
 } from './cline-models.js'
@@ -241,6 +242,12 @@ export class ClineAdapter extends LlmAdapter {
   private readonly fetchImpl: typeof fetch
   /** 远端模型目录缓存（首次成功后填充）。 */
   private remoteModels: ClineModel[] | undefined
+  /** 各端点最近一次成功结果，仅在确认是同一账号时用于部分失败的回退。 */
+  private remoteSources: {
+    account: string
+    recommended?: Pick<ClineRemoteModels, 'freeIds' | 'entries'>
+    models?: string[]
+  } | undefined
   /** 正在进行中的目录加载（避免并发重复请求）。 */
   private loading: Promise<void> | undefined
   /**
@@ -316,13 +323,18 @@ export class ClineAdapter extends LlmAdapter {
    * ⚠️ **并发去重**：`listModels` 与 `resolveModel` 会在启动时被 DSH 并发调用，
    * 不去重会打出多份重复的远端请求（两个端点各一次，乘以并发数）。
    */
-  private async ensureRemoteModels(): Promise<void> {
-    if (this.remoteModels !== undefined) return
+  private async ensureRemoteModels(options: CatalogReadOptions = {}): Promise<void> {
+    if (!options.refreshRemote && this.remoteModels !== undefined) return
     await this.catalogGate.run(async () => {
       try {
         // 目录加载路径**没有**目标模型（它要一次列出全部模型），故不传 modelId：
         // 空串在 `getAvailableAccount` 里是「不按模型过滤」的合法语义，正是这里要的。
         const credential = await this.options.resolveCredential()
+        const credentialAccount = credential?.account_id?.trim()
+        const poolAccount = credential === undefined ? undefined : this.options.currentAccountId?.()?.trim()
+        const account = credentialAccount
+          ? `credential:${credentialAccount}`
+          : poolAccount ? `pool:${poolAccount}` : undefined
         const load = this.options.loadModels ?? ((opts: { credential?: ClineCredential }) =>
           loadClineModels(this.product, {
             ...opts.credential === undefined ? {} : { credential: opts.credential },
@@ -337,31 +349,49 @@ export class ClineAdapter extends LlmAdapter {
         const gotRemote = remote !== undefined
           ? hasClineRemoteModels(remote)
           : models.length > 0
-        let merged = models
-        if (models.length > 0) {
-          // ⚠️ **models.dev 是目录的第三个来源**（补缺的模型 + 可读名 + 上下文
-          // 窗口 + 图片能力），必须在这里合并 —— 合并进目录后，
-          // `inputModalitiesFor` 只看目录条目就够了（见其注释）。
-          // 它失败不影响目录本身（只记日志）。
-          merged = applyModelsDevCatalog(models, await this.ensureModelsDev())
-        }
-        // 目录部分失败时留下日志：静默降级会让用户看到「少了模型」却无从排查
-        // （两个端点独立容错，故这里只记 warning 不抛错）。
+        // 目录来源失败时保留日志，包括两端同时失败的情况。
         for (const warning of warnings) {
           // eslint-disable-next-line no-console
           console.warn(`[cline] 模型目录来源失败：${warning}`)
         }
+        // 两个端点都没有拿到条目时保持已有的整体快照。
         if (!gotRemote) return false
+
+        let nextSources: typeof this.remoteSources
+        let sourceModels = models
+        if (remote !== undefined) {
+          const previous = account !== undefined && this.remoteSources?.account === account
+            ? this.remoteSources : undefined
+          const recommended = remote.entries.length > 0
+            ? { freeIds: [...remote.freeIds], entries: [...remote.entries] }
+            : previous?.recommended
+          const modelIds = remote.remoteIds.length > 0 ? [...remote.remoteIds] : previous?.models
+          // 保留来源各自的状态：空 freeIds 在推荐端成功时是合法的新值。
+          sourceModels = mergeClineModels(this.product, {
+            freeIds: recommended?.freeIds ?? [],
+            entries: recommended?.entries ?? [],
+            remoteIds: modelIds ?? [],
+          })
+          if (account !== undefined) nextSources = { account, recommended, models: modelIds }
+        }
+        let merged = sourceModels
+        if (sourceModels.length > 0) {
+          // ⚠️ **models.dev 是目录的第三个来源**（补缺的模型 + 可读名 + 上下文
+          // 窗口 + 图片能力），必须在这里合并 —— 合并进目录后，
+          // `inputModalitiesFor` 只看目录条目就够了（见其注释）。
+          // 它失败不影响目录本身（只记日志）。
+          merged = applyModelsDevCatalog(sourceModels, await this.ensureModelsDev())
+        }
         this.remoteModels = merged
-        return true
+        if (remote !== undefined) this.remoteSources = nextSources
         return true
       } catch (error) {
-        // 拉取失败保持未定义，后续 listModels/resolveModel 仍回退静态兜底表。
+        // 拉取失败时保留上次成功目录，从未成功时回退静态兜底表。
         // eslint-disable-next-line no-console
         console.warn(`[cline] 模型目录拉取失败：${error instanceof Error ? error.message : String(error)}`)
         return false
       }
-    })
+    }, options)
   }
 
   /**
@@ -374,14 +404,15 @@ export class ClineAdapter extends LlmAdapter {
    * @returns 读到的条目；失败返回空 Map（调用方无需区分）。
    */
   private async ensureModelsDev(): Promise<Map<string, ClineModelsDevEntry>> {
-    if (this.modelsDev !== undefined) return this.modelsDev
+    // models.dev 的加载器自带 6 小时 TTL，保留上次成功的能力表供失败时使用。
     if (this.modelsDevLoading !== undefined) {
       await this.modelsDevLoading
       return this.modelsDev ?? new Map()
     }
     this.modelsDevLoading = (async () => {
       try {
-        this.modelsDev = await this.loadModelsDev()
+        const catalog = await this.loadModelsDev()
+        if (catalog.size > 0) this.modelsDev = catalog
       } catch (error) {
         // eslint-disable-next-line no-console
         console.warn(`[cline] models.dev 目录拉取失败（缺的模型与图片能力退回本地兜底表）：${error instanceof Error ? error.message : String(error)}`)
@@ -428,7 +459,7 @@ export class ClineAdapter extends LlmAdapter {
     return source.map((model) => ({ id: model.id, name: clineDisplayName(model), isFree: model.isFree }))
   }
 
-  async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
+  async listModels(_provider: string, options: CatalogReadOptions = {}): Promise<readonly LlmModelInfo[]> {
     // ⚠️ 没有任何已登录账号时返回空数组 → DSH 的 `buildModelCatalog` 把整个
     // provider 分组隐藏（它显式 `.filter(group => group.models.length > 0)`）。
     // ⚠️ 必须返回 `[]` 而**不能抛错**（抛错会被归入 catalog 的 `failures`，
@@ -441,7 +472,7 @@ export class ClineAdapter extends LlmAdapter {
     // 模型集合（Channel Pack 的模型开关也据此渲染）。
     // ⚠️ 目录里**已经**并入 models.dev（补缺的模型 / 可读名 / 图片能力），
     // 故这里不需要再单独 await 一次模态表。
-    await this.ensureRemoteModels()
+    await this.ensureRemoteModels(options)
     const source = this.remoteModels ?? this.fallbackCatalog()
     // 用户在 Channel Pack 关闭的模型（黑名单制：不在表里即默认打开）。
     // 只影响此处对外播报的模型目录，不改变 resolveModel/stream 的路由能力

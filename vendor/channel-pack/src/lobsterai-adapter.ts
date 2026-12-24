@@ -33,7 +33,7 @@ import {
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AccountPool, providerCatalogVisible } from './account-pool.js'
-import { RemoteCatalogGate } from './remote-catalog-gate.js'
+import { RemoteCatalogGate, type CatalogReadOptions } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import { parseRateLimitError } from './llm-adapter.js'
 import {
@@ -745,14 +745,14 @@ export class LobsteraiAdapter extends LlmAdapter {
   }
 
   /**
-   * 懒加载远端模型目录（仅拉取一次）。
+   * 按需加载远端模型目录，主动刷新时重新拉取。
    *
    * `listModels` 与 `resolveModel` 共用：`resolveModel` 可能先于 `listModels`
    * 被调用（如直接从历史会话进入），此时同样需要触发一次拉取。
    */
-  private async ensureRemoteModels(): Promise<void> {
+  private async ensureRemoteModels(options: CatalogReadOptions = {}): Promise<void> {
     const fetchRemote = this.options.fetchRemoteModels
-    if (this.remoteModels !== undefined || fetchRemote === undefined) return
+    if (fetchRemote === undefined || (!options.refreshRemote && this.remoteModels !== undefined)) return
     // 闸门：并发去重 + 失败/空结果冷却（依据见 src/remote-catalog-gate.ts）。
     await this.catalogGate.run(async () => {
       const models = await fetchRemote()
@@ -760,7 +760,7 @@ export class LobsteraiAdapter extends LlmAdapter {
       this.remoteModels = models
       this.remoteMeta = new Map(models.map((model) => [model.id, model]))
       return true
-    })
+    }, options)
   }
 
   /**
@@ -854,12 +854,12 @@ export class LobsteraiAdapter extends LlmAdapter {
     return source.map((model) => ({ id: model.id, name: displayNameFor(model) }))
   }
 
-  async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
+  async listModels(_provider: string, options: CatalogReadOptions = {}): Promise<readonly LlmModelInfo[]> {
     // ⚠️ 门控放在 `ensureRemoteModels()` **之前**：没有已登录账号时连远端目录都
     // 不必拉。返回空数组 → DSH 的 `buildModelCatalog` 把整个 provider 分组隐藏。
     // ⚠️ 必须返回 `[]` 而**不能抛错**（抛错会被归入 catalog 的 `failures`）。
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return []
-    await this.ensureRemoteModels()
+    await this.ensureRemoteModels(options)
     const source = this.remoteModels ?? this.staticFallbackModels()
     // 用户在 Channel Pack 关闭的模型（黑名单制：不在表里即默认打开）。
     const disabled = this.options.accountPool?.disabledModelsFor(this.product.id)

@@ -17,6 +17,7 @@ import {
   fetchModels,
   refreshToken,
   runBuddyLoginFlow,
+  type BuddyCatalogSources,
   type BuddyLoginFlowOptions,
 } from './buddy-oauth.js'
 import { RefreshScheduler } from './refresh.js'
@@ -102,6 +103,8 @@ function parseCredential(value: string): BuddyCredential | undefined {
 
 /** Buddy 登录服务：轮询式登录 + refresh_token 静默续期。 */
 export class BuddyAuth extends Service {
+  private catalogSources?: { accountId: string; sources: BuddyCatalogSources }
+
   /** 本实例所属的产品配置（CodeBuddy 或 WorkBuddy）。 */
   readonly product: BuddyProduct
 
@@ -427,8 +430,8 @@ export class BuddyAuth extends Service {
   }
 
   /**
-   * GET /v3/config → 获取远端模型列表（craft agent 的 models）。
-   * 失败或未登录时返回空数组（调用方回退到内置列表）。
+   * 合并企业目录和 /v3/config 的模型。未登录或两端都失败时返回空数组，
+   * 调用方继续使用上次成功的清单或内置列表。
    *
    * 优先使用账号池中的可用账号；无账号池或池为空时回退到固定凭据 ref。
    *
@@ -441,7 +444,11 @@ export class BuddyAuth extends Service {
     // 优先账号池
     if (pool) {
       const available = await pool.getAvailableAccount(this.product.id, '')
-      if (available) return fetchModels(available.credential as BuddyCredential, this.fetchImpl, undefined, this.product)
+      if (available) {
+        const accountId = available.entry.id
+        if (this.catalogSources?.accountId !== accountId) this.catalogSources = { accountId, sources: {} }
+        return fetchModels(available.credential as BuddyCredential, this.fetchImpl, undefined, this.product, this.catalogSources.sources)
+      }
     }
     const resolved = await this.ctx.credentials.resolve(credentialRef(this.credentialRefName))
     if (!resolved) return []

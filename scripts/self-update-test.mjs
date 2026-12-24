@@ -419,7 +419,7 @@ for (let attempt = 0; ; attempt++) {
       return response.ok ? await response.json() : null
     }, { message: 'summary 未就绪' })
     assert.equal(summary.update.canSelfUpdate, true, '伪全局目录注入后必须判定为 global')
-    assert.equal(summary.update.current, '1.3.0')
+    assert.equal(summary.update.current, JSON.parse(fs.readFileSync(path.join(root, 'packages/standalone/package.json'), 'utf8')).version)
     await waitFor(async () => (await fetch(`http://127.0.0.1:${service.port}/api/management/summary`, { signal: AbortSignal.timeout(5000) })
       .then(response => response.json())).update?.latest === '1.9.9', { message: '首检后 latest 必须为 1.9.9' })
     const run = await fetch(`http://127.0.0.1:${service.port}/api/management/update/run`, {

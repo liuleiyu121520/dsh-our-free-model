@@ -63,6 +63,12 @@ export interface RemoteModel {
   name: string
 }
 
+/** 同一账号下两个目录来源各自的上次成功结果。 */
+export interface CodeArtsCatalogSources {
+  gateway?: RemoteModel[]
+  builtin?: RemoteModel[]
+}
+
 /** 模块级内存缓存：远端拉取或磁盘加载后填充；availableCodeArtsModels 优先读取。 */
 let memoryCache: RemoteModel[] | undefined
 
@@ -160,12 +166,14 @@ async function fetchSignedGet(
 export async function fetchCodeArtsRemoteModels(
   credential: CodeArtsCredential,
   fetcher: typeof fetch = directFetch,
+  sources: CodeArtsCatalogSources = {},
+  isCurrent: () => boolean = () => true,
 ): Promise<RemoteModel[]> {
   const { access_key_id: ak, secret_access_key: sk, security_token: st } = credential
   if (!ak || !sk) return []
 
-  const models: RemoteModel[] = []
-  const seen = new Set<string>()
+  let gatewayModels: RemoteModel[] | undefined
+  let builtinModels: RemoteModel[] | undefined
   // 来自 gateway/config 的 benefit 模型 id —— 调用时必须带 maas_type: benefit。
   //
   // ⚠️ 只记录**未被去掉日期后缀**的 id（即 chat 请求真正发出的那个 id）。
@@ -182,6 +190,8 @@ export async function fetchCodeArtsRemoteModels(
   if (gatewayText !== undefined) {
     const arr = extractJsonArray(gatewayText, ['result', 'models'])
     if (arr !== undefined) {
+      const models: RemoteModel[] = []
+      const seen = new Set<string>()
       for (const item of arr) {
         if (typeof item === 'object' && item !== null) {
           const entry = item as Record<string, unknown>
@@ -194,6 +204,7 @@ export async function fetchCodeArtsRemoteModels(
           }
         }
       }
+      if (models.length > 0) gatewayModels = models
     }
   }
 
@@ -208,23 +219,38 @@ export async function fetchCodeArtsRemoteModels(
   if (snapText !== undefined) {
     const arr = extractJsonArray(snapText, ['builtinModels'])
     if (arr !== undefined) {
+      const models: RemoteModel[] = []
+      const seen = new Set<string>()
       for (const item of arr) {
         if (typeof item === 'object' && item !== null) {
           const mi = parseModelInfo(item as Record<string, unknown>, seen)
           if (mi) models.push(mi)
         }
       }
+      if (models.length > 0) builtinModels = models
     }
   }
 
   // 持久化 benefit 集合：chat 请求签名时据此决定是否带 maas_type。
   // 仅在确实从 gateway 拿到模型时写入，避免把空集合覆盖掉可用缓存。
-  if (benefitIds.length > 0) {
+  if (benefitIds.length > 0 && isCurrent()) {
     setBenefitMemoryCache(benefitIds)
     saveBenefitCache(benefitIds)
   }
 
-  return models
+  // 两端都失败时由调用方保留整份快照；单端失败时只复用该端的上次结果。
+  if (gatewayModels === undefined && builtinModels === undefined) return []
+  if (gatewayModels !== undefined) sources.gateway = gatewayModels
+  if (builtinModels !== undefined) sources.builtin = builtinModels
+  // 同 ID 优先使用本轮成功的元数据，两端均成功时沿用 gateway 优先级。
+  const primary = gatewayModels ?? builtinModels ?? []
+  const secondary = gatewayModels !== undefined ? sources.builtin ?? [] : sources.gateway ?? []
+  const seen = new Set<string>()
+  return [...primary, ...secondary].filter(model => {
+    if (seen.has(model.id)) return false
+    seen.add(model.id)
+    return true
+  })
 }
 
 /**

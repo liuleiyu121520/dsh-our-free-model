@@ -52,9 +52,19 @@ ofm
 ```bash
 ofm --port 18900            # 指定端口（占用时自动换）
 ofm --data-dir ~/ofm-data   # 数据目录，默认 ~/.our-free-model
-ofm --no-refresh            # 不自动刷新模型清单
+ofm --no-refresh            # 关闭定时刷新，账号渠道启动时仍会加载目录
 ofm --help                  # 全部选项
 ```
+
+## 模型清单刷新
+
+服务默认每 15 分钟更新一次模型清单。可在「服务设置 → 模型刷新」调整间隔。
+WorkBuddy、CodeBuddy、CodeArts、LobsterAI、TRAE、Cline、Loomy、Raccoon、MiniMax 和 ZCode
+会重新获取上游目录。某个渠道拉取失败或返回空目录时，保留该进程中上次成功获取的清单。
+Qoder、Qoder 中国版和 Gemini 仍使用内置目录。
+
+智能调度页可见时每 30 秒更新候选模型，保留未保存的排序和选择。新模型不会自动加入调度池。
+清单刷新不会发送推理请求。
 
 ## 自动更新
 

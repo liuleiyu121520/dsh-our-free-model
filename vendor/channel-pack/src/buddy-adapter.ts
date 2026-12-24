@@ -18,7 +18,7 @@ import {
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
 import { AccountPool, providerCatalogVisible } from './account-pool.js'
-import { RemoteCatalogGate } from './remote-catalog-gate.js'
+import { RemoteCatalogGate, type CatalogReadOptions } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import {
   RATE_LIMIT_FALLBACK_MS,
@@ -938,15 +938,6 @@ export class BuddyAdapter extends LlmAdapter {
   }
 
   /**
-   * 模型列表：优先使用 /v3/config 动态拉取的远端列表，否则回退静态默认。
-   * 动态拉取失败时静默回退（与 Rust fetch_models 的 Vec::new() 语义一致）。
-   */
-  /**
-   * 懒加载远端模型目录（仅拉取一次）。listModels 与 resolveModel 共用：
-   * resolveModel 可能先于 listModels 被调用（如直接进入会话），此时同样
-   * 触发一次远端拉取，保证 /v3/config 的 maxInputTokens 能生效。
-   */
-  /**
    * 按产品的像素预算派生一张图片的**请求版本**。
    *
    * 判据与回退都在共享的 `projectRequestImage` 里（raccoon 用的是同一份 ——
@@ -965,9 +956,9 @@ export class BuddyAdapter extends LlmAdapter {
     })
   }
 
-  private async ensureRemoteModels(): Promise<void> {
+  private async ensureRemoteModels(options: CatalogReadOptions = {}): Promise<void> {
     const fetchRemote = this.options.fetchRemoteModels
-    if (this.remoteModels !== undefined || fetchRemote === undefined) return
+    if (fetchRemote === undefined || (!options.refreshRemote && this.remoteModels !== undefined)) return
     // 闸门：并发去重 + 失败/空结果冷却（详见 src/remote-catalog-gate.ts 的
     // 实测依据）。Buddy 的目录端点超时上限 60s，失败不冷却会让首屏在
     // 「每个模型重试一次」的放大下长时间空转。
@@ -986,7 +977,7 @@ export class BuddyAdapter extends LlmAdapter {
           .map((model) => [model.id, model.contextWindow as number]),
       )
       return true
-    })
+    }, options)
   }
 
   /**
@@ -1144,12 +1135,12 @@ export class BuddyAdapter extends LlmAdapter {
     return source.map((model) => ({ id: model.id, name: displayNameFor(model, source) }))
   }
 
-  async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
+  async listModels(_provider: string, options: CatalogReadOptions = {}): Promise<readonly LlmModelInfo[]> {
     // ⚠️ 门控放在 `ensureRemoteModels()` **之前**：没有已登录账号时连远端目录都
     // 不必拉。返回空数组 → DSH 的 `buildModelCatalog` 把整个 provider 分组隐藏。
     // ⚠️ 必须返回 `[]` 而**不能抛错**（抛错会被归入 catalog 的 `failures`）。
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return []
-    await this.ensureRemoteModels()
+    await this.ensureRemoteModels(options)
     const source = this.remoteModels ?? this.staticFallbackModels()
     // 用户在 Channel Pack 关闭的模型（黑名单制：不在表里即默认打开）。
     // 按本适配器的产品 id 取表，CodeBuddy 与 WorkBuddy 的开关互不影响。

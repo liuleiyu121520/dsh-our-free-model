@@ -752,7 +752,9 @@ export function parseModelsFromConfig(body: unknown): BuddyRemoteModel[] {
   // 是白名单式重建，不在产品兜底表里的 id 会被丢弃，而两个端点下发的 id
   // 集合不同（实测 `hy4-preview-f` 只在 /v3/config 里且被 agent 引用），
   // 该标记让「服务端说可选」的模型得以保留。
-  const agentReferencedIds = new Set<string>()
+  // 先收集试用横幅，避免同 ID 已在 models 中时被去重逻辑漏掉可选标记。
+  const trialIds = trialModelIds(record)
+  const agentReferencedIds = new Set(trialIds)
   if (Array.isArray(record.agents)) {
     for (const agent of record.agents as unknown[]) {
       if (typeof agent !== 'object' || agent === null) continue
@@ -813,22 +815,7 @@ export function parseModelsFromConfig(body: unknown): BuddyRemoteModel[] {
   for (const id of metaById.keys()) push(id)
 
   // 3. 追加试用模型（试用横幅下发的 targetModelId）
-  for (const id of trialModelIds(record)) {
-    if (isAutoSelectAlias(id) || seen.has(id)) continue
-    seen.add(id)
-    const meta = metaById.get(id)
-    const rate = normalizeCreditsRate(meta?.credits)
-    const discounted = promotions.get(id)
-    parsed.push({
-      id,
-      name: displayNameForModel(id),
-      ...parseModelMeta(meta),
-      ...rate !== undefined ? { creditsRate: rate } : {},
-      ...discounted !== undefined ? { discountedCreditsRate: discounted } : {},
-      // 试用横幅本身就是「服务端推荐可用」的信号，与 agent 引用同义。
-      agentReferenced: true,
-    })
-  }
+  for (const id of trialIds) push(id)
 
   return parsed
 }

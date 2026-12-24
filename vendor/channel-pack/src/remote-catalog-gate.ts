@@ -24,8 +24,8 @@
  *
  * ## 三道语义
  *
- * 1. **命中缓存**：调用方自己判 `remoteModels !== undefined` 后直接返回，
- *    不进本闸门（保持既有「成功即永久缓存」的行为）。
+ * 1. **命中缓存**：普通读取直接返回已有目录。定时刷新仍经过闸门，
+ *    拿到非空结果后才替换缓存，刷新期间的推理继续使用上次成功的目录。
  * 2. **并发去重**：同一次加载的多个调用共享同一个 Promise。
  * 3. **失败/空结果冷却**：`run` 返回 `false` 表示这次没拿到目录，
  *    在 `cooldownMs` 内不再重试。
@@ -36,6 +36,13 @@
 
 /** 失败 / 空结果后的默认冷却时长。 */
 export const REMOTE_CATALOG_COOLDOWN_MS = 30_000
+
+/** 只有目录刷新任务可以要求重拉。模型选择、推理、账号状态轮询复用现有快照。 */
+export interface CatalogReadOptions {
+  refreshRemote?: boolean
+  /** 调用方仍会得到可用清单，另行报告本轮未获取到远端数据。 */
+  onRefreshFailed?: () => void
+}
 
 export interface RemoteCatalogGateOptions {
   /** 冷却毫秒数，默认 {@link REMOTE_CATALOG_COOLDOWN_MS}。 */
@@ -71,18 +78,18 @@ export class RemoteCatalogGate {
   /**
    * 至多发起一次加载。
    *
-   * - 冷却中：**不调用** `run`，直接返回。
+   * - 冷却中仅允许新一轮显式目录刷新，普通读取不重试。
    * - 已有在飞的加载：等它，不重复调用 `run`。
    * - 否则调用 `run`；返回 `false`（或抛错）即进入冷却。
    *
    * @param run 执行实际拉取，并在成功时自行落缓存；返回是否拿到了非空目录。
    */
-  async run(run: () => Promise<boolean>): Promise<void> {
+  async run(run: () => Promise<boolean>, options: CatalogReadOptions = {}): Promise<void> {
     if (this.inFlight !== undefined) {
-      await this.inFlight
+      if (!await this.inFlight) options.onRefreshFailed?.()
       return
     }
-    if (this.cooling()) return
+    if (!options.refreshRemote && this.cooling()) return
     // ⚠ **不能**写成 `this.inFlight = (async () => { … finally { this.inFlight = undefined } })()`：
     // 若 `run()` **同步抛错**，那个 IIFE 会在任何 `await` 之前整段同步跑完
     // （catch → finally 把 `inFlight` 置回 `undefined`），**然后**外层赋值又把
@@ -102,6 +109,7 @@ export class RemoteCatalogGate {
     try {
       const got = await task
       this.retryAt = got ? undefined : this.now() + this.cooldownMs
+      if (!got) options.onRefreshFailed?.()
     } finally {
       if (this.inFlight === task) this.inFlight = undefined
     }

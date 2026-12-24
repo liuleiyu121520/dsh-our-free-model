@@ -26,7 +26,7 @@ import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelIn
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { AccountPool, providerCatalogVisible } from './account-pool.js'
 import { reasoningRankOf } from './reasoning-ladder.js'
-import { RemoteCatalogGate } from './remote-catalog-gate.js'
+import { RemoteCatalogGate, type CatalogReadOptions } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import {
   TRAE_DEFAULT_MODEL,
@@ -234,7 +234,7 @@ export interface TraeAdapterOptions {
   /** 静默续期凭据。 */
   refresh: (accountId?: string, reason?: 'auth') => Promise<void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
-  fetchRemoteModels?: () => Promise<TraeRemoteModel[]>
+  fetchRemoteModels?: (refreshRemote: boolean) => Promise<TraeRemoteModel[]>
   fetchImpl?: typeof fetch
   /** 多账号池（用于限流时切换账号）。 */
   accountPool?: AccountPool
@@ -661,20 +661,20 @@ export class TraeAdapter extends LlmAdapter {
     return { id, name: this.product.displayName }
   }
 
-  /** 懒加载远端模型目录（仅拉取一次）。 */
-  private async ensureRemoteModels(): Promise<void> {
+  /** 按需加载远端模型目录，主动刷新时重新拉取。 */
+  private async ensureRemoteModels(options: CatalogReadOptions = {}): Promise<void> {
     const fetchRemote = this.options.fetchRemoteModels
-    if (this.remoteModels !== undefined || fetchRemote === undefined) return
+    if (fetchRemote === undefined || (!options.refreshRemote && this.remoteModels !== undefined)) return
     // 闸门：并发去重 + 失败/空结果冷却（依据见 src/remote-catalog-gate.ts）。
     // Trae 的目录超时上限 30s（src/trae.ts:68），失败不冷却会被 buildModelCatalog
     // 放大成「每模型一次」。
     await this.catalogGate.run(async () => {
-      const models = await fetchRemote()
+      const models = await fetchRemote(options.refreshRemote === true)
       if (models.length === 0) return false
       this.remoteModels = models
       this.remoteMeta = new Map(models.map((model) => [model.id, model]))
       return true
-    })
+    }, options)
   }
 
   /**
@@ -851,7 +851,7 @@ export class TraeAdapter extends LlmAdapter {
     return source.map((model) => ({ id: model.id, name: traeDisplayName(model) }))
   }
 
-  async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
+  async listModels(_provider: string, options: CatalogReadOptions = {}): Promise<readonly LlmModelInfo[]> {
     // ⚠️ 门控放在 `ensureRemoteModels()` **之前**：没有已登录账号时连远端目录都
     // 不必拉（省掉一次无谓的 HTTP 请求）。没有任何已登录账号时返回空数组，让
     // DSH 的 `buildModelCatalog`（它 `.filter(group => group.models.length > 0)`）
@@ -859,7 +859,7 @@ export class TraeAdapter extends LlmAdapter {
     // ⚠️ 这里必须返回 `[]` 而**不能抛错**：抛错会被归入 catalog 的 `failures`，
     // 界面上反而多出一条 provider 报错。
     if (!await providerCatalogVisible(this.options.accountPool, this.product.id)) return []
-    await this.ensureRemoteModels()
+    await this.ensureRemoteModels(options)
     // 过滤逻辑分两层：
     //
     // 第一层（解析时，`parseTraeBatchModelList`）：硬性过滤 `usage !==

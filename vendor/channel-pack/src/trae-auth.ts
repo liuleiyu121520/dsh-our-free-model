@@ -639,11 +639,11 @@ export class TraeAuth extends Service {
    * resolved from store」）。真正需要关注的失败（HTTP 非 2xx、网络异常）
    * 才记录。
    */
-  async fetchModels(pool?: AccountPool): Promise<TraeRemoteModel[]> {
+  async fetchModels(pool?: AccountPool, refreshRemote = false): Promise<TraeRemoteModel[]> {
     // 命中缓存直接返回（**含空结果**）—— 见 `modelsCache` 的字段注释：
     // 适配器不缓存空结果，没有这一层就会在未登录时反复发真实请求。
     const cached = this.modelsCache
-    if (cached !== undefined && Date.now() - cached.at < TraeAuth.MODELS_CACHE_TTL_MS) {
+    if (!refreshRemote && cached !== undefined && Date.now() - cached.at < TraeAuth.MODELS_CACHE_TTL_MS) {
       return cached.models
     }
     const models = await this.fetchModelsUncached(pool)

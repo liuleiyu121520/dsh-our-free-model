@@ -16,6 +16,8 @@ export async function createChannelRuntime({ dataDir, logger = console, stats })
   let rows = []
   let providers = []
   let refreshing
+  let refreshingRemote = false
+  let changedDuringRefresh = false
   let refreshTimer
   let finishClose
   let failed
@@ -38,6 +40,7 @@ export async function createChannelRuntime({ dataDir, logger = console, stats })
     if (message.type === 'closed') { finishClose?.(); return }
     if (message.type === 'changed') {
       if (closed) return
+      if (refreshing) { changedDuringRefresh = true; return }
       clearTimeout(refreshTimer)
       refreshTimer = setTimeout(() => { void refresh().catch(error => logger.warn?.(`渠道目录刷新失败：${error.message}`)) }, 200)
       refreshTimer.unref?.()
@@ -73,9 +76,25 @@ export async function createChannelRuntime({ dataDir, logger = console, stats })
       worker.postMessage({ type, id, ...payload })
     })
   }
-  function refresh({ report = false } = {}) {
+  function refresh({ report = false, refreshRemote = false } = {}) {
+    // 模型开关变化只需重算本地可见性。定时刷新撞上这类重算时，仍要再拉一次上游。
+    if (refreshing && refreshRemote && !refreshingRemote) {
+      return refreshing.then(() => refresh({ report, refreshRemote }))
+    }
     if (!refreshing) {
-      refreshing = call('models').then(value => { rows = value.rows; return value }).finally(() => { refreshing = undefined })
+      refreshingRemote = refreshRemote
+      refreshing = call('models', { refreshRemote }).then(value => {
+        rows = value.rows
+        return value
+      }).finally(() => {
+        refreshing = undefined
+        refreshingRemote = false
+        // 某个渠道可能先于其他渠道完成。刷新期间改动的开关需在落地后重算。
+        if (changedDuringRefresh && !closed) {
+          changedDuringRefresh = false
+          void refresh().catch(error => logger.warn?.(`渠道目录刷新失败：${error.message}`))
+        }
+      })
     }
     return report ? refreshing : refreshing.then(value => value.rows)
   }
@@ -138,7 +157,7 @@ export async function createChannelRuntime({ dataDir, logger = console, stats })
   try {
     const timeout = setTimeout(() => readyReject(new Error('渠道初始化超时')), 30000)
     try { await ready } finally { clearTimeout(timeout) }
-    runtime.ready = refresh().catch(error => { if (!closed) logger.warn?.(`渠道启动清单刷新失败：${error.message}`) })
+    runtime.ready = refresh({ refreshRemote: true }).catch(error => { if (!closed) logger.warn?.(`渠道启动清单刷新失败：${error.message}`) })
     return runtime
   } catch (error) { await runtime.close(); throw error }
 }
